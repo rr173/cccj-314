@@ -21,6 +21,7 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
 
+from . import identities
 from .db import write_transaction
 from .errors import (
     Conflict,
@@ -1097,21 +1098,68 @@ def _visitor_has_redeemed(
     ).fetchone()
 
 
+def _person_has_redeemed(
+    conn: sqlite3.Connection, campaign_id: int, member_ids: Sequence[str]
+) -> sqlite3.Row | None:
+    """A voucher under any member id counts as the person's single redemption."""
+
+    if not member_ids:
+        return None
+    placeholders = ",".join("?" for _ in member_ids)
+    return conn.execute(
+        f"SELECT * FROM gift_vouchers WHERE campaign_id = ?"
+        f" AND visitor_id IN ({placeholders}) ORDER BY id LIMIT 1",
+        (campaign_id, *member_ids),
+    ).fetchone()
+
+
+def _latest_person_registration(
+    conn: sqlite3.Connection, campaign_id: int, member_ids: Sequence[str]
+) -> sqlite3.Row | None:
+    if not member_ids:
+        return None
+    placeholders = ",".join("?" for _ in member_ids)
+    return conn.execute(
+        f"SELECT * FROM gift_registrations WHERE campaign_id = ?"
+        f" AND visitor_id IN ({placeholders}) ORDER BY id DESC LIMIT 1",
+        (campaign_id, *member_ids),
+    ).fetchone()
+
+
+def _person_live_registrations(
+    conn: sqlite3.Connection, campaign_id: int, member_ids: Sequence[str]
+) -> list[sqlite3.Row]:
+    if not member_ids:
+        return []
+    placeholders = ",".join("?" for _ in member_ids)
+    return conn.execute(
+        f"SELECT * FROM gift_registrations WHERE campaign_id = ?"
+        f" AND visitor_id IN ({placeholders}) AND status IN ('waiting', 'promised')"
+        f" ORDER BY id",
+        (campaign_id, *member_ids),
+    ).fetchall()
+
+
 def _visitor_is_eligible(
-    conn: sqlite3.Connection, campaign_id: int, visitor_id: str
+    conn: sqlite3.Connection, campaign_id: int, member_ids: Sequence[str]
 ) -> dict[str, Any] | None:
+    """Eligibility comes from a qualifying confirmed exposure of *any* member."""
+
+    if not member_ids:
+        return None
+    placeholders = ",".join("?" for _ in member_ids)
     row = conn.execute(
-        """
+        f"""
         SELECT e.key AS experiment_key, e.id AS experiment_id, x.variant AS variant
         FROM exposures x
         JOIN gift_eligible_versions gev
           ON gev.experiment_id = x.experiment_id AND gev.variant = x.variant
         JOIN experiments e ON e.id = x.experiment_id
-        WHERE gev.campaign_id = ? AND x.visitor_id = ?
+        WHERE gev.campaign_id = ? AND x.visitor_id IN ({placeholders})
         ORDER BY x.id
         LIMIT 1
         """,
-        (campaign_id, visitor_id),
+        (campaign_id, *member_ids),
     ).fetchone()
     if row is None:
         return None
@@ -1134,22 +1182,26 @@ def check_eligibility(
     with write_transaction(conn):
         campaign = _get_campaign(conn, campaign_key)
         _prepare_campaign_state(conn, campaign, now_us)
+        member_ids = identities.resolve_members(conn, visitor_id)
+        placeholders = ",".join("?" for _ in member_ids)
         rows = conn.execute(
-            """
-            SELECT e.key AS experiment_key, x.variant AS variant,
+            f"""
+            SELECT e.key AS experiment_key, x.visitor_id AS visitor_id,
+                   x.variant AS variant,
                    x.confirmed_at_us AS confirmed_at_us
             FROM exposures x
             JOIN gift_eligible_versions gev
               ON gev.experiment_id = x.experiment_id AND gev.variant = x.variant
             JOIN experiments e ON e.id = x.experiment_id
-            WHERE gev.campaign_id = ? AND x.visitor_id = ?
+            WHERE gev.campaign_id = ? AND x.visitor_id IN ({placeholders})
             ORDER BY x.id
             """,
-            (campaign["id"], visitor_id),
+            (campaign["id"], *member_ids),
         ).fetchall()
         matches = [
             {
                 "experiment_key": row["experiment_key"],
+                "visitor_id": row["visitor_id"],
                 "variant": row["variant"],
                 "version": row["variant"],
                 "confirmed_at": iso_us(row["confirmed_at_us"]),
@@ -1158,6 +1210,7 @@ def check_eligibility(
         ]
         return {
             "visitor_id": visitor_id,
+            "identity": identities.identity_payload(conn, visitor_id),
             "campaign_key": campaign["key"],
             "eligible": bool(matches),
             "is_eligible": bool(matches),
@@ -1244,9 +1297,12 @@ def register_visitor(
         campaign_id = int(campaign["id"])
         _expire_commitments(conn, campaign_id, now_us)
 
+        # All member ids of the merged person share one registration/voucher.
+        member_ids = identities.resolve_members(conn, visitor_id)
+
         idem = _find_by_idempotency_key(conn, idempotency_key)
         if idem is not None:
-            if idem["visitor_id"] != visitor_id:
+            if idem["visitor_id"] not in member_ids:
                 raise Conflict(
                     "idempotency key was already used by another visitor",
                     code="idempotency_key_conflict",
@@ -1260,16 +1316,13 @@ def register_visitor(
         accepted_ids = _normalize_accepted_refs(conn, campaign_id, pickup_points)
         accepted_json = json.dumps(accepted_ids)
 
-        active = conn.execute(
-            """
-            SELECT * FROM gift_registrations
-            WHERE campaign_id = ? AND visitor_id = ?
-              AND status IN ('waiting', 'promised')
-            ORDER BY id DESC LIMIT 1
-            """,
-            (campaign_id, visitor_id),
-        ).fetchone()
-        if active is not None:
+        active_registrations = _person_live_registrations(
+            conn, campaign_id, member_ids
+        )
+        if active_registrations:
+            # The merge guarantees at most one surviving live registration per
+            # person per campaign; keep returning it through any member id.
+            active = active_registrations[-1]
             existing_ids = json.loads(active["accepted_point_ids_json"])
             if set(existing_ids) != set(accepted_ids):
                 raise Conflict(
@@ -1292,7 +1345,7 @@ def register_visitor(
             ).fetchone()
             return registration_payload(conn, active, now_us=now_us, reused=True)
 
-        redeemed = _visitor_has_redeemed(conn, campaign_id, visitor_id)
+        redeemed = _person_has_redeemed(conn, campaign_id, member_ids)
         if redeemed is not None:
             raise Conflict(
                 "visitor has already redeemed a trial-gift voucher",
@@ -1307,7 +1360,7 @@ def register_visitor(
                 details={"status": campaign["status"]},
             )
 
-        eligibility = _visitor_is_eligible(conn, campaign_id, visitor_id)
+        eligibility = _visitor_is_eligible(conn, campaign_id, member_ids)
         if eligibility is None:
             raise GiftNotEligible(
                 "visitor does not have a confirmed exposure of an eligible experiment version"
@@ -1414,13 +1467,24 @@ def _find_registration(
 
     elif visitor_id is not None:
         visitor_id = _clean_text(visitor_id, field="visitor_id")
+        member_ids = identities.resolve_members(conn, visitor_id)
+        placeholders = ",".join("?" for _ in member_ids)
+        # After a merge several member ids can each have a registration row.
+        # Prefer the surviving live entry, then a redeemed one (its voucher
+        # remains usable), and only then terminal cancelled/expired history.
         reg = conn.execute(
-            """
+            f"""
             SELECT * FROM gift_registrations
-            WHERE campaign_id = ? AND visitor_id = ?
-            ORDER BY id DESC LIMIT 1
+            WHERE campaign_id = ? AND visitor_id IN ({placeholders})
+            ORDER BY CASE status
+                WHEN 'waiting' THEN 0
+                WHEN 'promised' THEN 0
+                WHEN 'redeemed' THEN 1
+                ELSE 2
+            END, id DESC
+            LIMIT 1
             """,
-            (campaign_id, visitor_id),
+            (campaign_id, *member_ids),
         ).fetchone()
         if reg is None:
             raise GiftNotFound("visitor has no trial-gift registration")
@@ -1429,11 +1493,15 @@ def _find_registration(
 
     if reg is None:  # pragma: no cover - defensive
         raise GiftNotFound("trial-gift registration was not found")
-    if visitor_id is not None and reg["visitor_id"] != visitor_id:
-        raise GiftCommitmentRejected(
-            "registration does not belong to this visitor",
-            code="registration_visitor_mismatch",
-        )
+    if visitor_id is not None:
+        # A merged person may operate through a member id different from the
+        # original registration's visitor id; both resolve to the same group.
+        reg_members = identities.resolve_members(conn, reg["visitor_id"])
+        if visitor_id not in reg_members:
+            raise GiftCommitmentRejected(
+                "registration does not belong to this visitor",
+                code="registration_visitor_mismatch",
+            )
     return reg
 
 
@@ -1512,13 +1580,21 @@ def list_pickup_points(
             "server_time_us": now_us,
         }
         if visitor_id:
+            member_ids = identities.resolve_members(conn, visitor_id.strip())
+            placeholders = ",".join("?" for _ in member_ids)
             reg = conn.execute(
-                """
+                f"""
                 SELECT * FROM gift_registrations
-                WHERE campaign_id = ? AND visitor_id = ?
-                ORDER BY id DESC LIMIT 1
+                WHERE campaign_id = ? AND visitor_id IN ({placeholders})
+                ORDER BY CASE status
+                    WHEN 'waiting' THEN 0
+                    WHEN 'promised' THEN 0
+                    WHEN 'redeemed' THEN 1
+                    ELSE 2
+                END, id DESC
+                LIMIT 1
                 """,
-                (campaign["id"], visitor_id.strip()),
+                (campaign["id"], *member_ids),
             ).fetchone()
             if reg is not None:
                 payload = registration_payload(conn, reg, now_us=now_us)
@@ -1561,7 +1637,8 @@ def cancel_registration(
             return registration_payload(conn, reg, now_us=now_us, reused=True)
 
         if reg["status"] == "redeemed":
-            voucher = _visitor_has_redeemed(conn, campaign_id, reg["visitor_id"])
+            member_ids = identities.resolve_members(conn, reg["visitor_id"])
+            voucher = _person_has_redeemed(conn, campaign_id, member_ids)
             raise Conflict(
                 "registration has already been redeemed",
                 code="already_redeemed",
@@ -1756,11 +1833,13 @@ def redeem_gift(
                 (idempotency_key,),
             ).fetchone()
             if existing_by_key is not None:
-                if visitor_id and existing_by_key["visitor_id"] != visitor_id:
-                    raise Conflict(
-                        "idempotency key was already used by another visitor",
-                        code="idempotency_key_conflict",
-                    )
+                if visitor_id:
+                    key_members = identities.resolve_members(conn, visitor_id)
+                    if existing_by_key["visitor_id"] not in key_members:
+                        raise Conflict(
+                            "idempotency key was already used by another visitor",
+                            code="idempotency_key_conflict",
+                        )
                 payload = _voucher_payload(conn, existing_by_key)
                 payload.update(replayed=True, idempotent_replay=True)
                 return _with_nested_voucher(payload)
@@ -1772,7 +1851,18 @@ def redeem_gift(
             registration_ref=registration_ref,
             commitment_ref=commitment_ref,
         )
+        # The registration keeps its original visitor id; the caller may use
+        # any member id of the merged person to continue the same business.
         visitor_id = reg["visitor_id"]
+
+        # One redemption per person per campaign, reachable through any member.
+        person_voucher = _person_has_redeemed(
+            conn, campaign_id, identities.resolve_members(conn, visitor_id)
+        )
+        if person_voucher is not None:
+            payload = _voucher_payload(conn, person_voucher)
+            payload.update(replayed=True, idempotent_replay=True)
+            return _with_nested_voucher(payload)
 
         commitment = None
         if reg["current_commitment_id"] is not None:
@@ -1933,6 +2023,165 @@ def redeem_gift(
         payload = _voucher_payload(conn, voucher)
         payload.update({"replayed": False, "idempotent_replay": False})
         return _with_nested_voucher(payload)
+
+
+# ---------------------------------------------------------------------------
+# Identity merge folding
+# ---------------------------------------------------------------------------
+
+
+def _cancel_live_registration(
+    conn: sqlite3.Connection,
+    registration: sqlite3.Row,
+    now_us: int,
+) -> None:
+    """Cancel one surviving-but-rejected registration and its active promise.
+
+    Revoked promises can never be honoured; their registration becomes
+    terminal so it releases any queue share under the normal queue rules.
+    Expired promises never participate in the keep/drop choice because they
+    are already terminal.
+    """
+
+    if registration["current_commitment_id"] is not None:
+        conn.execute(
+            """
+            UPDATE gift_commitments
+            SET status = 'cancelled', cancelled_at_us = ?
+            WHERE id = ? AND status = 'active'
+            """,
+            (now_us, registration["current_commitment_id"]),
+        )
+    conn.execute(
+        """
+        UPDATE gift_registrations
+        SET status = 'cancelled', cancelled_at_us = ?, updated_at_us = ?
+        WHERE id = ? AND status IN ('waiting', 'promised')
+        """,
+        (now_us, now_us, registration["id"]),
+    )
+
+
+def _live_registration_rank(row: sqlite3.Row) -> tuple[int, int]:
+    """Promises beat waiting entries; within a kind the earlier queue wins."""
+
+    kind = 0 if row["status"] == "promised" else 1
+    return (kind, int(row["queue_seq"]))
+
+
+def merge_gift_state(
+    conn: sqlite3.Connection,
+    *,
+    source_group_id: int,
+    target_group_id: int,
+    source_members: Sequence[str],
+    target_members: Sequence[str],
+    now_us: int,
+) -> dict[str, Any]:
+    """Fold trial-gift state for an identity merge, per affected campaign.
+
+    Rules (applied independently for every campaign touched by either group):
+
+    * both groups already redeemed the campaign -> the whole merge is
+      rejected and nothing on either side changes;
+    * one side redeemed -> its voucher is kept untouched and every surviving
+      live registration/promise of the merged person is cancelled;
+    * neither redeemed -> at most one live registration survives: an active
+      promise outranks a waiting entry, and within the same kind the entry
+      with the earlier queue position wins.  The winner keeps its queue slot,
+      accepted pickup points and promise deadline; losers are cancelled.
+    Expired promises do not take part.  After the cancellations each affected
+    campaign's queue advances under its normal rules, so the released share
+    is reused by the next waiters.
+    """
+
+    all_members = sorted(set(source_members) | set(target_members))
+    if not all_members:
+        return {"campaigns": []}
+    placeholders = ",".join("?" for _ in all_members)
+    member_bindings = tuple(all_members)
+
+    # Only campaigns actually touched by these visitors are inspected; other
+    # visitors and unrelated campaigns are never scanned.
+    campaign_rows = conn.execute(
+        f"""
+        SELECT DISTINCT c.* FROM gift_campaigns c
+        WHERE c.id IN (
+            SELECT campaign_id FROM gift_registrations
+            WHERE visitor_id IN ({placeholders})
+            UNION
+            SELECT campaign_id FROM gift_vouchers
+            WHERE visitor_id IN ({placeholders})
+            UNION
+            SELECT campaign_id FROM gift_commitments
+            WHERE visitor_id IN ({placeholders})
+        ) ORDER BY c.id
+        """,
+        member_bindings + member_bindings + member_bindings,
+    ).fetchall()
+
+    summaries: list[dict[str, Any]] = []
+    for campaign in campaign_rows:
+        campaign_id = int(campaign["id"])
+        # Lazy expiry is member-scoped so unrelated visitors are never touched.
+        _expire_commitments(conn, campaign_id, now_us)
+
+        source_voucher = _person_has_redeemed(conn, campaign_id, source_members)
+        target_voucher = _person_has_redeemed(conn, campaign_id, target_members)
+        if source_voucher is not None and target_voucher is not None:
+            raise Conflict(
+                "identity merge rejected: both visitors have already redeemed"
+                " the same trial-gift campaign",
+                code="gift_merge_already_redeemed",
+                details={
+                    "campaign_key": campaign["key"],
+                    "source_voucher_code": source_voucher["code"],
+                    "keep_voucher_code": target_voucher["code"],
+                },
+            )
+
+        live = _person_live_registrations(conn, campaign_id, all_members)
+        cancelled_ids: list[int] = []
+        kept_id: int | None = None
+        kept_voucher_code: str | None = None
+
+        if source_voucher is not None or target_voucher is not None:
+            # The existing voucher stays exactly as it is; no second copy may
+            # exist for the merged person, so every live entry is cancelled.
+            voucher = target_voucher or source_voucher
+            kept_voucher_code = voucher["code"]
+            for registration in live:
+                _cancel_live_registration(conn, registration, now_us)
+                cancelled_ids.append(int(registration["id"]))
+        elif live:
+            # No redemption: keep the single highest-ranked live entry.
+            winner = min(live, key=_live_registration_rank)
+            kept_id = int(winner["id"])
+            for registration in live:
+                if int(registration["id"]) == kept_id:
+                    continue
+                _cancel_live_registration(conn, registration, now_us)
+                cancelled_ids.append(int(registration["id"]))
+
+        # The affected campaign advances its own queue normally; released
+        # shares become available to later waiters.
+        refreshed_campaign = conn.execute(
+            "SELECT * FROM gift_campaigns WHERE id = ?", (campaign_id,)
+        ).fetchone()
+        _advance_queue(conn, refreshed_campaign, now_us)
+
+        summaries.append(
+            {
+                "campaign_key": campaign["key"],
+                "campaign_id": campaign_id,
+                "kept_registration_id": kept_id,
+                "kept_voucher_code": kept_voucher_code,
+                "cancelled_registration_ids": cancelled_ids,
+                "cancelled_count": len(cancelled_ids),
+            }
+        )
+
+    return {"campaigns": summaries}
 
 
 # Friendly aliases for callers/tests that use the domain language directly.

@@ -102,6 +102,8 @@ Admin (send `X-Admin-Token`):
 | GET | `/api/admin/experiments[/{key}]` | – |
 | GET | `/api/admin/experiments/{key}/reservations` | `?limit&offset` |
 | GET | `/api/admin/experiments/{key}/exposures` | `?limit&offset` |
+| POST | `/api/admin/identities/merge` (alias `/api/admin/visitors/merge`) | `{"source_visitor_id","keep_visitor_id"}` — merge two identity groups |
+| GET | `/api/admin/identities/{visitor_id}` | Identity group and primary id |
 | GET | `/api/admin/round` | – |
 
 `ttl_seconds` defaults to 300 and is capped at 3600.
@@ -115,7 +117,113 @@ Errors use one envelope:
 Codes: `visitor_conflict`, `experiment_paused`, `already_exposed`,
 `permit_rejected` (`permit_not_found`, `permit_visitor_mismatch`,
 `permit_used`, `permit_voided`, `permit_expired`), `not_found`,
-`unauthorized`, `validation_error`, `conflict`, `http_error`.
+`unauthorized`, `validation_error`, `conflict`,
+`gift_merge_already_redeemed`, `http_error`.
+
+## Identity groups and admin merges
+
+The same person may first browse under an anonymous visitor id and later take
+part in experiments or register for a trial gift under a logged-in id.  The
+external identity system decides that two ids are the same person; an
+administrator then records that decision with an identity merge.  This service
+performs no identification itself, never splits a group and serves no page.
+
+### Merge operation
+
+`POST /api/admin/identities/merge` (the alias
+`POST /api/admin/visitors/merge` is mounted too) requires the usual
+`X-Admin-Token` and accepts:
+
+```json
+{"source_visitor_id": "anon-123", "keep_visitor_id": "user-456"}
+```
+
+Common aliases are accepted for the fields: `source_id`/`source`/
+`anonymous_id`/`from_visitor_id` and `keep_id`/`keep`/`target_visitor_id`/
+`primary_visitor_id`.  Both ids are grouped lazily, so merging ids that have
+no history yet is allowed.  The response returns the surviving
+`primary_visitor_id` (always the kept group's *current* primary id, not
+necessarily the literal `keep_visitor_id`), every `members` id, and summaries
+of the experiment and trial-gift changes.  `GET
+/api/admin/identities/{visitor_id}` returns the same identity description.
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/admin/identities/merge \
+  -H 'Content-Type: application/json' \
+  -H 'X-Admin-Token: secret' \
+  -d '{"source_visitor_id": "anon-123", "keep_visitor_id": "user-456"}'
+# -> {"merged": true, "idempotent": false,
+#     "primary_visitor_id": "user-456",
+#     "members": ["anon-123", "user-456"],
+#     "experiment": {"voided_permits": 2, ...},
+#     "trial_gift": {"campaigns": [...]}, ...}
+```
+
+Membership is stored in `identity_groups` / `identity_members`; every merge is
+append-only audited in `identity_merge_log`.  Historical rows (exposures,
+permits, assignments, gift records, settlement orders and batches) always keep
+their original visitor id -- merging only changes group membership.
+
+Repeating a merge whose two ids already share a group is idempotent: it returns
+`"idempotent": true` and never voids a newly issued permit or changes a
+registration.  After a merge, presenting either id to any experiment or
+trial-gift endpoint acts on the same person.
+
+### Experiment-side folding
+
+* **Confirmed exposures are immutable history.** Their original visitor id,
+  variant, confirmation time and the mutually-exclusive tag snapshot are never
+  modified.  Every old exposure keeps constraining the merged person's new
+  experiments.
+* **One surviving version per experiment.** If several members confirmed the
+  same experiment, the earliest confirmed variant governs future claims; a
+  same-confirmation-time tie resolves to the lexicographically smaller original
+  visitor id.  With no confirmed exposure, the earliest reserved assignment
+  wins.  Reserved assignments converge on that variant; a first claim by a
+  member with no history inherits it instead of hashing a fresh variant.
+* **Unconfirmed permits are voided.** All still-active presentation permits of
+  both groups are voided (`voided_reason: "identity_merged"`, lapsed ones first
+  marked expired), so the frontend must re-claim.  New exposures still record
+  the original visitor id of the current visit.
+* **Reads distinguish history from the current version.**
+  `GET /api/visitors/{visitor_id}` now carries an `identity` block and, per
+  experiment, an `effective_variant` plus separate `confirmed_exposures`
+  (each with its original visitor id) while the legacy
+  `reserved_variant`/`confirmed_exposure` fields remain for the requested id.
+  Any member id returns the same person-level view.
+
+### Trial-gift-side folding
+
+A qualifying confirmed exposure of *any* member id makes the person eligible.
+The merge folds each affected campaign independently and only touches
+campaigns the two groups actually use:
+
+* **Both groups already redeemed the campaign** → the whole merge is rejected
+  with `gift_merge_already_redeemed` (HTTP 409) and neither side changes.
+* **One side redeemed** → its voucher is kept untouched and every other live
+  registration/promise of the merged person is cancelled.
+* **Neither side redeemed** → at most one live registration survives: an active
+  promise outranks a waiting entry; within the same kind the earlier
+  `queue_seq` wins.  Expired promises do not participate.  The winner keeps its
+  queue position, accepted pickup points and promise deadline; losers are
+  cancelled and their revoked promises can never be honoured.
+
+Cancelled registrations release their share, and each affected campaign then
+advances its queue under the normal rules.  The kept registration or voucher
+can be operated with any member id; retrying a completed redemption still
+returns the original voucher, and one person can never hold two vouchers for a
+campaign.
+
+### Concurrency and settlement
+
+The merge runs in one `BEGIN IMMEDIATE` transaction together with the
+experiment and gift folding, so a claim, confirmation, registration or
+redemption observes either the complete pre-merge or the complete post-merge
+state.  All state is in the same SQLite file and survives a restart.  Revenue
+settlement is deliberately unaffected: orders keep the original visitor id
+they were submitted with, attribution of new revisions still follows that id,
+and delivered batches are never rewritten.
+
 
 ## Trial-gift campaign
 

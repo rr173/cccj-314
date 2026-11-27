@@ -290,6 +290,55 @@ CREATE TABLE IF NOT EXISTS settlement_batch_lines (
 
 CREATE INDEX IF NOT EXISTS idx_settlement_batch_lines_batch
     ON settlement_batch_lines(batch_id);
+
+-- -------------------------------------------------------------------------
+-- Identity groups (admin-driven visitor merges)
+--
+-- The identity system tells this service that several stable visitor ids are
+-- the same person.  A group is created lazily by the admin merge operation;
+-- visitors that have never been merged simply have no group row and every
+-- lookup treats them as a singleton group.  Historical rows (exposures,
+-- permits, assignments, gift records, orders) always keep the *original*
+-- visitor id they were written with; the group table only maps member ids to
+-- their current group, whose ``primary_visitor_id`` is the surviving main id.
+-- Groups are merged in place: the source group is emptied and removed, so
+-- member ids always resolve to exactly one live group.
+-- -------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS identity_groups (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    primary_visitor_id TEXT NOT NULL,
+    created_at_us      INTEGER NOT NULL,
+    updated_at_us      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS identity_members (
+    -- One row per known visitor id; being a row means the id belongs to a
+    -- group.  The PRIMARY KEY makes a second membership for the same id
+    -- impossible.
+    group_id     INTEGER NOT NULL REFERENCES identity_groups(id),
+    visitor_id   TEXT NOT NULL PRIMARY KEY,
+    merged_at_us INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_identity_members_group
+    ON identity_members(group_id);
+
+-- Append-only audit trail of admin merge decisions.  Group ids are stored as
+-- plain integers because the source group is deleted once its members move;
+-- the log must remain readable regardless.
+CREATE TABLE IF NOT EXISTS identity_merge_log (
+    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_visitor_id        TEXT NOT NULL,
+    keep_visitor_id          TEXT NOT NULL,
+    source_group_id          INTEGER NOT NULL,
+    target_group_id          INTEGER NOT NULL,
+    result_primary_visitor_id TEXT NOT NULL,
+    merged_at_us             INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_identity_merge_log_visitors
+    ON identity_merge_log(source_visitor_id, keep_visitor_id);
 """
 
 

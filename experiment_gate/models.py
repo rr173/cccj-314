@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MAX_TAGS = 50
 MAX_TAG_LENGTH = 64
@@ -146,4 +146,53 @@ class ExperimentUpdate(BaseModel):
             raise ValueError("name must not be null")
         if "tags" in provided and self.tags is None:
             raise ValueError("tags must not be null")
+        return self
+
+
+class IdentityMergeRequest(BaseModel):
+    """Admin request to fold two visitor ids into one identity group.
+
+    ``source_visitor_id`` is the id being merged away; ``keep_visitor_id``
+    names the group whose current primary id survives.  The identity system is
+    responsible for deciding that the two ids are the same person -- this
+    service only records the decision.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_visitor_id: str = Field(
+        min_length=1,
+        max_length=200,
+        validation_alias=AliasChoices(
+            "source_visitor_id",
+            "source_visitor",
+            "source_id",
+            "source",
+            "from_visitor_id",
+            "anonymous_id",
+            "merged_visitor_id",
+        ),
+    )
+    keep_visitor_id: str = Field(
+        min_length=1,
+        max_length=200,
+        validation_alias=AliasChoices(
+            "keep_visitor_id",
+            "keep_visitor",
+            "keep_id",
+            "keep",
+            "target_visitor_id",
+            "target_id",
+            "canonical_visitor_id",
+            "primary_visitor_id",
+        ),
+    )
+
+    _clean_source = field_validator("source_visitor_id", mode="before")(_clean_visitor_id)
+    _clean_keep = field_validator("keep_visitor_id", mode="before")(_clean_visitor_id)
+
+    @model_validator(mode="after")
+    def _distinct_ids(self) -> "IdentityMergeRequest":
+        if self.source_visitor_id == self.keep_visitor_id:
+            raise ValueError("source_visitor_id and keep_visitor_id must differ")
         return self

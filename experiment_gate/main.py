@@ -35,11 +35,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import service, trial_gift
+from . import identities, service, trial_gift
 from .db import connect, init_db
 from .errors import ApiError, NotFound, Unauthorized
 from .gift_api import register_gift_routes
-from .models import ClaimRequest, ConfirmRequest, ExperimentCreate, ExperimentUpdate
+from .models import ClaimRequest, ConfirmRequest, ExperimentCreate, ExperimentUpdate, IdentityMergeRequest
 from .service import _UNSET
 
 DEFAULT_DB_PATH = os.environ.get(
@@ -329,6 +329,35 @@ def create_app(
         conn: sqlite3.Connection = Depends(get_conn),
     ) -> dict:
         return service.experiment_exposures(conn, key, limit=limit, offset=offset)
+
+    # ------------------------------------------------------------------
+    # Identity merges (admin only; same token as every other admin route)
+    # ------------------------------------------------------------------
+
+    @app.post("/api/admin/identities/merge", dependencies=admin)
+    @app.post("/api/admin/visitors/merge", dependencies=admin)
+    def admin_merge_identities(
+        body: IdentityMergeRequest,
+        conn: sqlite3.Connection = Depends(get_conn),
+    ) -> dict:
+        return identities.merge_identities(
+            conn,
+            source_visitor_id=body.source_visitor_id,
+            keep_visitor_id=body.keep_visitor_id,
+            now_us=now(),
+        )
+
+    @app.get(
+        "/api/admin/identities/{visitor_id:path}",
+        dependencies=admin,
+    )
+    def admin_get_identity(
+        visitor_id: str, conn: sqlite3.Connection = Depends(get_conn)
+    ) -> dict:
+        visitor_id = visitor_id.strip()
+        if not visitor_id or len(visitor_id) > 200:
+            raise NotFound("visitor id is empty or too long")
+        return identities.get_identity(conn, visitor_id)
 
     # Trial-gift campaign endpoints.  They use the same database, clock,
     # envelope and admin token as the experiment endpoints.
