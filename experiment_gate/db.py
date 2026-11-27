@@ -89,6 +89,115 @@ CREATE INDEX IF NOT EXISTS idx_exposures_visitor
     ON exposures(visitor_id);
 CREATE INDEX IF NOT EXISTS idx_assignments_experiment
     ON assignments(experiment_id);
+
+-- -------------------------------------------------------------------------
+-- Trial gift campaign
+--
+-- A campaign designates confirmed experiment versions that make a visitor
+-- eligible, flexible pickup points and per-point lifetime copy capacities.
+-- Promises do not reserve a particular point; feasibility is a capacitated
+-- bipartite matching problem over every currently valid promise.
+-- -------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS gift_campaigns (
+    id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+    key                         TEXT NOT NULL UNIQUE,
+    name                        TEXT NOT NULL,
+    status                      TEXT NOT NULL DEFAULT 'active'
+                                CHECK (status IN ('active', 'paused', 'closed')),
+    commitment_ttl_seconds      INTEGER NOT NULL CHECK (commitment_ttl_seconds > 0),
+    created_at_us               INTEGER NOT NULL,
+    updated_at_us               INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gift_eligible_versions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id   INTEGER NOT NULL REFERENCES gift_campaigns(id) ON DELETE CASCADE,
+    experiment_id INTEGER NOT NULL REFERENCES experiments(id),
+    variant       TEXT NOT NULL,
+    created_at_us INTEGER NOT NULL,
+    UNIQUE (campaign_id, experiment_id, variant)
+);
+
+CREATE TABLE IF NOT EXISTS gift_pickup_points (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id   INTEGER NOT NULL REFERENCES gift_campaigns(id) ON DELETE CASCADE,
+    key           TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    total_copies  INTEGER NOT NULL CHECK (total_copies >= 0),
+    created_at_us INTEGER NOT NULL,
+    updated_at_us INTEGER NOT NULL,
+    UNIQUE (campaign_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS gift_registrations (
+    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id              INTEGER NOT NULL REFERENCES gift_campaigns(id),
+    visitor_id               TEXT NOT NULL,
+    queue_seq                INTEGER NOT NULL,
+    accepted_point_ids_json  TEXT NOT NULL,
+    status                   TEXT NOT NULL DEFAULT 'waiting'
+                             CHECK (status IN (
+                                 'waiting', 'promised', 'redeemed',
+                                 'cancelled', 'expired'
+                             )),
+    idempotency_key          TEXT,
+    current_commitment_id    INTEGER,
+    registered_at_us         INTEGER NOT NULL,
+    updated_at_us            INTEGER NOT NULL,
+    cancelled_at_us          INTEGER,
+    expired_at_us            INTEGER,
+    redeemed_at_us           INTEGER,
+    UNIQUE (campaign_id, queue_seq),
+    UNIQUE (idempotency_key)
+);
+
+-- At most one live registration/promise per visitor in a campaign.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_gift_registrations_one_active
+    ON gift_registrations(campaign_id, visitor_id)
+    WHERE status IN ('waiting', 'promised');
+
+CREATE INDEX IF NOT EXISTS idx_gift_registrations_queue
+    ON gift_registrations(campaign_id, status, queue_seq);
+CREATE INDEX IF NOT EXISTS idx_gift_registrations_visitor
+    ON gift_registrations(campaign_id, visitor_id, id);
+
+CREATE TABLE IF NOT EXISTS gift_commitments (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id      INTEGER NOT NULL REFERENCES gift_campaigns(id),
+    registration_id  INTEGER NOT NULL UNIQUE REFERENCES gift_registrations(id),
+    visitor_id       TEXT NOT NULL,
+    token            TEXT NOT NULL UNIQUE,
+    status           TEXT NOT NULL DEFAULT 'active'
+                     CHECK (status IN ('active', 'redeemed', 'cancelled', 'expired')),
+    issued_at_us     INTEGER NOT NULL,
+    expires_at_us    INTEGER NOT NULL,
+    redeemed_at_us   INTEGER,
+    cancelled_at_us  INTEGER,
+    expired_at_us    INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_gift_commitments_campaign_status
+    ON gift_commitments(campaign_id, status, expires_at_us);
+CREATE INDEX IF NOT EXISTS idx_gift_commitments_visitor
+    ON gift_commitments(campaign_id, visitor_id);
+
+CREATE TABLE IF NOT EXISTS gift_vouchers (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id        INTEGER NOT NULL REFERENCES gift_campaigns(id),
+    commitment_id      INTEGER NOT NULL UNIQUE REFERENCES gift_commitments(id),
+    registration_id    INTEGER NOT NULL UNIQUE REFERENCES gift_registrations(id),
+    visitor_id         TEXT NOT NULL,
+    code               TEXT NOT NULL UNIQUE,
+    pickup_point_id    INTEGER NOT NULL REFERENCES gift_pickup_points(id),
+    idempotency_key    TEXT,
+    redeemed_at_us     INTEGER NOT NULL,
+    UNIQUE (campaign_id, visitor_id),
+    UNIQUE (campaign_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_gift_vouchers_point
+    ON gift_vouchers(campaign_id, pickup_point_id);
 """
 
 

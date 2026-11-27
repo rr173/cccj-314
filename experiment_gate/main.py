@@ -35,9 +35,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import service
+from . import service, trial_gift
 from .db import connect, init_db
 from .errors import ApiError, NotFound, Unauthorized
+from .gift_api import register_gift_routes
 from .models import ClaimRequest, ConfirmRequest, ExperimentCreate, ExperimentUpdate
 from .service import _UNSET
 
@@ -214,7 +215,34 @@ def create_app(
         visitor_id = visitor_id.strip()
         if not visitor_id or len(visitor_id) > 200:
             raise NotFound("visitor id is empty or too long")
-        return service.visitor_state(conn, visitor_id, now())
+
+        # The catch-all experiment visitor route also naturally receives the
+        # optional /gift and /trial-gift suffix aliases.
+        gift_suffix = None
+        for suffix in ("/trial-gift", "/gift"):
+            if visitor_id.endswith(suffix):
+                gift_suffix = suffix
+                break
+        if gift_suffix is not None:
+            actual_visitor_id = visitor_id[: -len(gift_suffix)].rstrip("/")
+            if actual_visitor_id:
+                return trial_gift.get_registration_status(
+                    conn, now_us=now(), visitor_id=actual_visitor_id
+                )
+
+        current_now = now()
+        state = service.visitor_state(conn, visitor_id, current_now)
+        # Also expose the current trial-gift state on the established visitor
+        # read endpoint.  The gift call performs its own lazy expiry/queue pass.
+        try:
+            gift_state = trial_gift.get_registration_status(
+                conn, now_us=current_now, visitor_id=visitor_id
+            )
+        except NotFound:
+            gift_state = None
+        state["trial_gift"] = gift_state
+        state["gift"] = gift_state
+        return state
 
     @app.get("/api/round")
     def public_round(conn: sqlite3.Connection = Depends(get_conn)) -> dict:
@@ -301,6 +329,10 @@ def create_app(
         conn: sqlite3.Connection = Depends(get_conn),
     ) -> dict:
         return service.experiment_exposures(conn, key, limit=limit, offset=offset)
+
+    # Trial-gift campaign endpoints.  They use the same database, clock,
+    # envelope and admin token as the experiment endpoints.
+    register_gift_routes(app)
 
     return app
 

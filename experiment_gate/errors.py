@@ -60,3 +60,38 @@ class PermitRejected(ApiError):
 
     code = "permit_rejected"
     status_code = 409
+
+
+class GiftOperationError(ApiError):
+    """Base class for trial-gift eligibility, promise and redemption failures."""
+
+    code = "gift_conflict"
+    status_code = 409
+
+
+class GiftValidationError(GiftOperationError):
+    code = "validation_error"
+    status_code = 422
+
+
+class GiftNotFound(NotFound):
+    # Keep the repository's stable generic not-found code; details identify
+    # whether the missing resource is a campaign, registration or pickup point.
+    code = "not_found"
+
+
+class GiftNotEligible(GiftOperationError):
+    code = "not_eligible"
+    status_code = 409
+
+
+class GiftRegistrationConflict(GiftOperationError):
+    code = "gift_registration_conflict"
+
+
+class GiftCommitmentRejected(GiftOperationError):
+    code = "gift_commitment_rejected"
+
+
+class GiftPointUnavailable(GiftOperationError):
+    code = "pickup_point_unavailable"

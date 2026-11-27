@@ -814,3 +814,22 @@ def experiment_exposures(
             "limit": limit,
             "offset": offset,
         }
+
+# Trial-gift operations live in their own module because the feasibility and
+# queue logic is substantial.  Re-exporting them here keeps the historical
+# service entry point complete.
+from .trial_gift import (  # noqa: E402,F401
+    cancel_registration as cancel_gift_registration,
+    cancel_registration as cancel_trial_gift,
+    get_registration_status as get_gift_registration_status,
+    get_registration_status as get_trial_gift_status,
+    redeem_gift,
+    redeem_gift as redeem_trial_gift,
+    register_visitor as register_for_trial_gift,
+    register_visitor as register_gift_visitor,
+    update_pickup_point_capacity,
+    update_pickup_point_capacity as set_gift_point_capacity,
+    upsert_campaign as configure_trial_gift_campaign,
+    upsert_campaign as create_gift_campaign,
+    upsert_campaign as upsert_gift_campaign,
+)

@@ -117,6 +117,143 @@ Codes: `visitor_conflict`, `experiment_paused`, `already_exposed`,
 `permit_used`, `permit_voided`, `permit_expired`), `not_found`,
 `unauthorized`, `validation_error`, `conflict`, `http_error`.
 
+## Trial-gift campaign
+
+The service also contains one trial-gift campaign. Operations configures:
+
+* the exact eligible pairs `(experiment, confirmed variant/version)`;
+* the promise lifetime in seconds (`commitment_ttl_seconds`, calculated from
+  the moment a promise is issued);
+* pickup points and each point's **total copies for the whole campaign**.
+
+Eligibility is checked only against `exposures`: a reserved assignment or an
+unconfirmed/active presentation permit is not enough. Pausing the experiment
+after confirmation does not remove eligibility.
+
+### Flexible promises and feasibility
+
+A promise does not reserve a pickup point. It guarantees that the visitor can
+redeem one copy at one of the points they accepted when registering. Before
+issuing a promise, the service runs a capacitated bipartite matching check:
+
+* left side: every active promise plus the candidate;
+* right side: accepted pickup points;
+* point capacity: `total_copies - already_redeemed_copies`.
+
+The candidate is issued only when the max flow equals the number of promises.
+Waiters are processed by stable `queue_seq`. A waiter that cannot currently be
+promised is skipped without changing its sequence, so later fit-able waiters
+can still receive promises.
+
+At redemption, the chosen point is deducted and the same matching check is run
+for all **other** active promises. If the choice would strand another promise,
+the redemption is rejected and the visitor's promise is not consumed. The
+status response returns only the points that pass this check now.
+
+Admin capacity reductions use the same invariant: a point total must remain at
+least its redeemed copies, and all active promises must remain simultaneously
+fulfillable. Existing vouchers and their redeemed point never change.
+
+Expiry is lazy and synchronized with the fake/real clock: every gift request
+first expires due promises, then performs its operation and runs the queue.
+Reads also perform this pass and return the resulting state, so no background
+timer is needed.
+
+### Canonical gift API
+
+Admin endpoints require the same `X-Admin-Token` header as experiment admin
+endpoints when `EXPERIMENT_GATE_ADMIN_TOKEN` is set.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST`/`PUT`/`PATCH` | `/api/admin/trial-gift/campaign` | Create or update campaign eligibility, TTL and points/capacities |
+| `GET` | `/api/admin/trial-gift/campaign` | Campaign configuration and registration counts |
+| `PATCH`/`PUT`/`POST` | `/api/admin/trial-gift/pickup-points/{point_key}` | Change one point's `total_copies` |
+| `POST` | `/api/trial-gift/register` | Register with `visitor_id` and accepted `pickup_point_keys` |
+| `GET`/`POST` | `/api/trial-gift/status` | `?visitor_id=...` (or JSON body); advances expiry/queue |
+| `GET` | `/api/trial-gift/visitors/{visitor_id}` | Gift status alias |
+| `POST` | `/api/trial-gift/cancel` | Cancel a waiting or unredeemed promised registration (`DELETE /registrations/{id}` also works) |
+| `POST` | `/api/trial-gift/redeem` | Redeem at `pickup_point_key`; returns a voucher |
+| `GET` | `/api/trial-gift/pickup-points?visitor_id=...` | Points and, for that visitor, currently selectable points |
+| `GET` | `/api/admin/trial-gift/registrations` | Admin queue/state list (`X-Admin-Token`) |
+
+The established `GET /api/visitors/{visitor_id}` response additionally
+contains `trial_gift` (and the same object as `gift`).
+
+Common resource-name aliases are also mounted under `/api/trial-gifts`,
+`/api/gift(s)`, `/api/gift-campaigns`, and snake_case variants. Requests may
+use `version` or `variant`, `capacity`/`quota`/`total_copies`, and
+`pickup_point_id` or `pickup_point_key`.
+
+#### Configure
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/admin/trial-gift/campaign \
+  -H 'Content-Type: application/json' \
+  -H 'X-Admin-Token: secret' \
+  -d '{
+    "key": "trial-2026",
+    "name": "Confirmed-version trial gift",
+    "commitment_ttl_seconds": 600,
+    "eligible_versions": [
+      {"experiment_key": "landing", "version": "treatment"}
+    ],
+    "pickup_points": [
+      {"key": "store-a", "name": "Store A", "total_copies": 20},
+      {"key": "store-b", "name": "Store B", "total_copies": 10}
+    ]
+  }'
+```
+
+#### Register and poll
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/trial-gift/register \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: 8f14...' \
+  -d '{
+    "visitor_id": "visitor-123",
+    "pickup_point_keys": ["store-a", "store-b"]
+  }'
+
+curl 'http://127.0.0.1:8000/api/trial-gift/status?visitor_id=visitor-123'
+```
+
+A waiting response has `status: "waiting"` and stable `queue_position`. When
+the lazy queue reaches the visitor, the response/status has
+`status: "promised"`, `commitment_token`, `expires_at`/`expires_at_us`, and
+`available_pickup_points`.
+
+#### Redeem, retry and cancel
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/trial-gift/redeem \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "visitor_id": "visitor-123",
+    "commitment_token": "from-register-or-status",
+    "pickup_point_key": "store-b"
+  }'
+```
+
+A successful response contains `voucher_code` and the fixed pickup point.
+Retrying the same commitment redemption returns the same voucher. Each
+visitor has at most one `gift_vouchers` row for the campaign. Repeating a
+registration while it is `waiting`/`promised` returns the same queue row; an
+`Idempotency-Key` header or body `idempotency_key` also makes retries safe
+after a terminal response.
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/trial-gift/cancel \
+  -H 'Content-Type: application/json' \
+  -d '{"visitor_id": "visitor-123"}'
+```
+
+Cancellation or expiry makes the old registration terminal. It does not
+automatically re-enter the queue; a later registration receives a new tail
+sequence. State is stored in the same SQLite file and survives restart. There
+is no delivery workflow and no UI.
+
 ## Frontend contract
 
 1. Call `claim`. On non-2xx, render the ordinary page.
