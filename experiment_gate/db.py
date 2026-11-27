@@ -198,6 +198,98 @@ CREATE TABLE IF NOT EXISTS gift_vouchers (
 
 CREATE INDEX IF NOT EXISTS idx_gift_vouchers_point
     ON gift_vouchers(campaign_id, pickup_point_id);
+
+-- -------------------------------------------------------------------------
+-- Revenue settlement ledger
+--
+-- Exactly one immutable ledger configuration (single-row settlement_config).
+-- The order system pushes full order snapshots; only the latest *valid*
+-- revision per order is current, but every valid revision is retained so a
+-- replay with the same revision number but different content is detectable.
+-- Closing a batch settles only the differences since the previous close;
+-- delivered batches are never rewritten -- later corrections surface as
+-- differences in the next batch.
+-- -------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS settlement_config (
+    id                    INTEGER PRIMARY KEY CHECK (id = 1),
+    lookback_seconds      INTEGER NOT NULL CHECK (lookback_seconds >= 0),
+    created_at_us         INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settlement_config_experiments (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    config_id      INTEGER NOT NULL REFERENCES settlement_config(id),
+    experiment_id  INTEGER NOT NULL REFERENCES experiments(id),
+    created_at_us  INTEGER NOT NULL,
+    UNIQUE (config_id, experiment_id)
+);
+
+-- One row per accepted (valid) order revision.  Exactly one revision per
+-- order is 'current'; a newer revision demotes the previous one to
+-- 'superseded'.  A close moves the current revision to 'settled'; a still
+-- newer revision arrives afterwards as a fresh 'current' row.  Lower
+-- revision rows stay for audit and same-number/different-content detection.
+CREATE TABLE IF NOT EXISTS settlement_orders (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id           TEXT NOT NULL,
+    revision           INTEGER NOT NULL CHECK (revision > 0),
+    visitor_id         TEXT NOT NULL,
+    paid_at_us         INTEGER NOT NULL,
+    paid_amount        INTEGER NOT NULL CHECK (paid_amount >= 0),
+    refunded_amount    INTEGER NOT NULL CHECK (refunded_amount >= 0),
+    net_amount         INTEGER NOT NULL
+                       CHECK (net_amount >= 0 AND net_amount = paid_amount - refunded_amount),
+    -- Snapshot of the attribution decided when this revision took effect.
+    -- NULL means the order is not attributed to any experiment version.
+    attributed_experiment_id  INTEGER REFERENCES experiments(id),
+    attributed_variant        TEXT,
+    state              TEXT NOT NULL
+                       CHECK (state IN ('current', 'superseded', 'settled')),
+    received_at_us     INTEGER NOT NULL,
+    settled_batch_id   INTEGER REFERENCES settlement_batches(id),
+    UNIQUE (order_id, revision)
+);
+
+-- At most one current effective revision per order, and the close scan is an
+-- index-only read of this partial set: no settled history is traversed.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_settlement_orders_current
+    ON settlement_orders(order_id) WHERE state = 'current';
+CREATE INDEX IF NOT EXISTS idx_settlement_orders_state
+    ON settlement_orders(state, received_at_us);
+CREATE INDEX IF NOT EXISTS idx_settlement_orders_order
+    ON settlement_orders(order_id, revision DESC);
+
+CREATE TABLE IF NOT EXISTS settlement_batches (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_key       TEXT NOT NULL UNIQUE,
+    seq             INTEGER NOT NULL UNIQUE,
+    opened_at_us    INTEGER NOT NULL,
+    closed_at_us    INTEGER NOT NULL,
+    previous_watermark_us INTEGER NOT NULL,
+    watermark_us    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settlement_batch_lines (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id                INTEGER NOT NULL REFERENCES settlement_batches(id),
+    order_id                TEXT NOT NULL,
+    -- Snapshot of the settled difference.  The *_experiment_id/variant columns
+    -- are NULL on the unattributed side.  Amounts are signed: reversals are
+    -- negative, postings positive.  The revision columns record which order
+    -- revision each side came from so a delivered batch is self-describing.
+    old_revision            INTEGER,
+    old_experiment_id       INTEGER REFERENCES experiments(id),
+    old_variant             TEXT,
+    old_net_amount          INTEGER,
+    new_revision            INTEGER NOT NULL,
+    new_experiment_id       INTEGER REFERENCES experiments(id),
+    new_variant             TEXT,
+    new_net_amount          INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_settlement_batch_lines_batch
+    ON settlement_batch_lines(batch_id);
 """
 
 

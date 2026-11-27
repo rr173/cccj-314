@@ -334,6 +334,11 @@ def create_app(
     # envelope and admin token as the experiment endpoints.
     register_gift_routes(app)
 
+    # Revenue settlement ledger: immutable config, order revisions, closes.
+    from .settlement_api import register_settlement_routes
+
+    register_settlement_routes(app)
+
     return app
 
 

@@ -254,6 +254,157 @@ automatically re-enter the queue; a later registration receives a new tail
 sequence. State is stored in the same SQLite file and survives restart. There
 is no delivery workflow and no UI.
 
+## Revenue settlement ledger
+
+Finance settles the **net revenue** (`paid_amount - refunded_amount`, both
+non-negative integers in the smallest currency unit; refunds can never exceed
+the amount paid) of order revisions by experiment version. There is exactly
+**one** ledger, enabled once and never modified. It lives in the same SQLite
+database, changes nothing about presentation permits or the trial-gift
+campaign, talks to no payment system, and records no click or behavioural
+detail.
+
+### Configuration and attribution
+
+Enabling names the participating experiments and the pre-payment look-back
+window (seconds, inclusive at both ends). The configuration is immutable:
+a second enable call is rejected with `settlement_already_configured`.
+
+Attribution is decided only when an order is **first seen** or when a newer
+revision changes the paying visitor or the payment time:
+
+* only *confirmed exposures* of that visitor in a named experiment count —
+  reserved assignments and unconfirmed permits are not exposures;
+* the confirmation time must fall in `[paid_at - lookback, paid_at]`;
+* the most recently confirmed qualifying exposure wins; ties resolve to the
+  smallest experiment key lexicographically, and the exposure's confirmed
+  version is used;
+* no qualifying exposure means the order is attributed to no version;
+* a money-only revision keeps the existing attribution (including "none"),
+  and exposures confirmed after the order exists never rewrite it;
+* pausing an experiment does not revoke an already-confirmed exposure.
+
+### Revisions
+
+The order system submits complete snapshots with a positive integer
+`revision`. Revisions may skip numbers. The highest revision number seen is
+the current effective revision of an order; older snapshots never change
+state. Re-sending the current revision with identical content is a no-op;
+the same revision number with different content is rejected
+(`revision_conflict`, HTTP 409). Orders without attribution are still stored
+and their latest valid revision stays queryable.
+
+Each order revision moves through three states: `current` (the one effective
+revision), `superseded` (demoted by a newer revision before any close) and
+`settled` (captured by a batch). At most one row per order is ever `current`,
+enforced by a partial unique index.
+
+### Closing batches
+
+A close names a caller-provided `batch_id` and covers every revision that took
+effect since the previous close (the first close reaches back to enablement).
+For each order it compares the previously settled attribution and net with
+the current ones and settles **only the signed difference**:
+
+* attribution moved: reverse the old net out of the old version (negative),
+  post the new net to the new version (positive);
+* same version: post only the net change;
+* the unattributed side posts nothing.
+
+The response contains the non-zero-difference order lines and signed totals
+grouped by experiment and version. A batch with no differences is confirmable
+as an explicit empty batch. Re-posting or querying the same `batch_id` always
+returns the original, immutable result — later refunds and corrections appear
+as differences in subsequent batches instead of rewriting delivered results.
+
+Every mutation runs in `BEGIN IMMEDIATE`, so a revision is committed wholly
+before or wholly after a close: nothing is missed or settled twice. The close
+scans only the `current` rows via a partial index — never settled history,
+unrelated orders or other visitors' exposures — and all state survives a
+service restart.
+
+### Settlement API
+
+All endpoints require the same `X-Admin-Token` as other admin endpoints when
+`EXPERIMENT_GATE_ADMIN_TOKEN` is set.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `PUT`/`POST` | `/api/admin/settlement/config` | Enable the ledger once: `{"experiment_keys": [...], "lookback_seconds": N}` |
+| `GET` | `/api/admin/settlement/config` | Read the immutable configuration |
+| `POST` | `/api/admin/settlement/orders` | Submit one full order revision snapshot |
+| `GET` | `/api/admin/settlement/orders/{order_id}` | Current effective revision and attribution |
+| `POST` | `/api/admin/settlement/batches/close` | Close `{"batch_id": "..."}`; retry-safe |
+| `GET` | `/api/admin/settlement/batches/{batch_id}` | Fetch a delivered batch (identical to the close response) |
+| `GET` | `/api/admin/settlement/batches` | List batches in close sequence |
+
+#### Enable and submit
+
+```bash
+curl -X PUT http://127.0.0.1:8000/api/admin/settlement/config \
+  -H 'Content-Type: application/json' -H 'X-Admin-Token: secret' \
+  -d '{"experiment_keys": ["landing", "checkout"], "lookback_seconds": 3600}'
+
+curl -X POST http://127.0.0.1:8000/api/admin/settlement/orders \
+  -H 'Content-Type: application/json' -H 'X-Admin-Token: secret' \
+  -d '{
+    "order_id": "ord-123",
+    "revision": 1,
+    "visitor_id": "visitor-123",
+    "paid_at": "2026-11-27T09:30:00+08:00",
+    "paid_amount": 12500,
+    "refunded_amount": 0
+  }'
+```
+
+`paid_at` must carry a timezone offset (e.g. `Z` or `+08:00`); it is
+normalized to an integer microsecond instant. The submission response reports
+`status` (`accepted` / `unchanged` / `ignored_stale`), `change`
+(`created` / `amount` / `attribution_and_amount` / `none`) and the resolved
+`attribution` (`null` when unattributed).
+
+#### Close and reconcile
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/admin/settlement/batches/close \
+  -H 'Content-Type: application/json' -H 'X-Admin-Token: secret' \
+  -d '{"batch_id": "fin-2026-11"}'
+```
+
+```json
+{
+  "batch_id": "fin-2026-11",
+  "seq": 1,
+  "opened_at": "1970-01-01T00:00:00.000000Z",
+  "closed_at": "2026-11-27T10:00:00.000000Z",
+  "previous_watermark_us": 0,
+  "watermark_us": 1795812000000000,
+  "lines": [
+    {
+      "order_id": "ord-123",
+      "old": null,
+      "new": {
+        "attribution": {"experiment_key": "landing", "experiment_name": "landing", "version": "treatment"},
+        "net_amount": 12500,
+        "revision": 1
+      },
+      "entries": [
+        {"experiment_key": "landing", "version": "treatment", "signed_net_amount": 12500}
+      ]
+    }
+  ],
+  "totals": [
+    {"experiment_key": "landing", "version": "treatment", "signed_net_amount": 12500}
+  ]
+}
+```
+
+A later partial refund of the same order settles on the same version as a
+single negative delta; a revision that moves the order to another version
+produces one reversal and one new posting. Repeating the close with
+`fin-2026-11`, or calling `GET .../batches/fin-2026-11`, returns exactly the
+payload above.
+
 ## Frontend contract
 
 1. Call `claim`. On non-2xx, render the ordinary page.
@@ -277,3 +428,11 @@ isolation, stable variants across expiry/pause/re-claim, expiry releasing the
 block, confirmed exposures blocking permanently, pause voiding only unconfirmed
 permits, tag edit effects split between live permits and snapshotted exposures,
 the concurrent-tag-edit first-confirm-wins resolution, and real thread races.
+
+The settlement suites (`tests/test_settlement_*.py`) additionally cover the
+immutable one-time configuration, inclusive look-back and recency/tie-break
+attribution, money-only revisions keeping attribution, revision skipping and
+same-number conflicts, signed delta settlement across batches (refunds,
+reversals, version moves, empty batches), retry/query idempotency, index-backed
+close scans, real-thread revision/close races, and durability across a service
+restart.
